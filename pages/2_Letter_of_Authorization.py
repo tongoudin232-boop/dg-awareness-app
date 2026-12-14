@@ -5,6 +5,7 @@ from dateutil.relativedelta import relativedelta
 import qrcode
 import io
 import os
+import re
 import time
 import base64
 import json
@@ -25,7 +26,7 @@ except ImportError:
 
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
+from googleapiclient.http import MediaIoBaseUpload, MediaIoBaseDownload
 
 st.set_page_config(
     page_title="Letter of Authorization - Sriwijaya Air & NAM Air",
@@ -94,6 +95,9 @@ SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapi
 SHEET_COLUMNS = ["nomor_induk", "nama", "nik_emp", "jabatan", "kategori", "role", "perusahaan", "no_hp", "distrik", "exp_dg_cert", "url_foto", "url_license", "tgl_submit", "status_verifikasi", "catatan_admin", "status_ujian", "nilai", "tgl_ujian", "loa_valid_until", "no_loa_in", "no_loa_sj", "jawaban_ujian"]
 TAB_NAME = "DataPesertaLoA"
 
+# Folder Google Drive tujuan penyimpanan foto & sertifikat (Uploads_LoA_DG)
+DRIVE_UPLOAD_FOLDER_ID = "12YtPRO-uBNvOzbxHs43EKJt7UatxxS7b".strip()
+
 def get_credentials():
     try:
         if "gcp_service_account" in st.secrets:
@@ -110,13 +114,13 @@ def get_credentials():
             creds_info["private_key"] = pk.strip()
             
         return Credentials.from_service_account_info(creds_info, scopes=SCOPES)
-    except Exception as e:
+    except Exception:
         return None
 
 def init_google_resources():
     creds = get_credentials()
     if not creds: 
-        return None, None, None, None, None
+        return None, None, None, DRIVE_UPLOAD_FOLDER_ID, DRIVE_UPLOAD_FOLDER_ID
     try:
         s_drv = build("drive", "v3", credentials=creds, cache_discovery=False)
         s_sht = build("sheets", "v4", credentials=creds, cache_discovery=False)
@@ -151,14 +155,11 @@ def init_google_resources():
             except Exception:
                 pass
 
-        if s_drv and (not fid or not lid):
-            try:
-                res = s_drv.files().list(pageSize=50, q="mimeType = 'application/vnd.google-apps.folder' and trashed = false", fields="files(id, name)").execute()
-                for f in res.get("files", []):
-                    if not fid and f["name"] == "LoA_Foto_Peserta": fid = f["id"]
-                    elif not lid and f["name"] == "LoA_Sertifikat_DG": lid = f["id"]
-            except Exception:
-                pass
+        # Kunci default folder foto & sertifikat ke Uploads_LoA_DG
+        if not fid:
+            fid = DRIVE_UPLOAD_FOLDER_ID
+        if not lid:
+            lid = DRIVE_UPLOAD_FOLDER_ID
 
         if s_sht and sid:
             try:
@@ -167,14 +168,155 @@ def init_google_resources():
                 if TAB_NAME not in s_names:
                     s_sht.spreadsheets().batchUpdate(spreadsheetId=sid, body={"requests": [{"addSheet": {"properties": {"title": TAB_NAME}}}]}).execute()
                     s_sht.spreadsheets().values().update(spreadsheetId=sid, range=f"{TAB_NAME}!A1", valueInputOption="USER_ENTERED", body={"values": [SHEET_COLUMNS]}).execute()
-            except Exception as e:
+            except Exception:
                 pass
 
         return s_sht, s_drv, sid, fid, lid
-    except Exception as e:
-        return None, None, None, None, None
+    except Exception:
+        return None, None, None, DRIVE_UPLOAD_FOLDER_ID, DRIVE_UPLOAD_FOLDER_ID
 
 service_sheets, service_drive, SPREADSHEET_ID, FOLDER_FOTO_ID, FOLDER_LICENSE_ID = init_google_resources()
+
+# ---------------------------------------------------------
+# HELPER GOOGLE DRIVE (EXTRACT ID, DOWNLOAD, & UPLOAD)
+# ---------------------------------------------------------
+def extract_drive_file_id(url_or_id: str):
+    if not url_or_id:
+        return None
+    s = str(url_or_id).strip()
+    patterns = [
+        r"/file/d/([a-zA-Z0-9_-]+)",
+        r"[?&]id=([a-zA-Z0-9_-]+)",
+        r"/d/([a-zA-Z0-9_-]+)"
+    ]
+    for pat in patterns:
+        m = re.search(pat, s)
+        if m:
+            return m.group(1)
+    return None
+
+@st.cache_data(ttl=600, show_spinner=False)
+def download_drive_bytes_cached(file_id: str):
+    if not file_id:
+        return None
+    # 1. Prioritas utama: Download terotentikasi langsung via Google Drive API
+    if service_drive:
+        try:
+            request = service_drive.files().get_media(fileId=file_id, supportsAllDrives=True)
+            fh = io.BytesIO()
+            downloader = MediaIoBaseDownload(fh, request)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk()
+            fh.seek(0)
+            data = fh.getvalue()
+            if data:
+                return data
+        except Exception:
+            pass
+
+    # 2. Fallback: Download via direct public URL
+    try:
+        direct_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+        req = urllib.request.Request(direct_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as response:
+            data = response.read()
+            if data:
+                return data
+    except Exception:
+        pass
+    return None
+
+def get_file_bytes_anywhere(file_url: str, local_glob_pattern: str = ""):
+    """Ambil bytes file dari lokal (jika masih ada) atau otomatis tarik dari Google Drive."""
+    url_clean = str(file_url or "").strip()
+
+    # Cek path lokal dulu (paling cepat)
+    if url_clean and not url_clean.startswith("http") and os.path.exists(url_clean):
+        try:
+            with open(url_clean, "rb") as f:
+                return f.read(), os.path.basename(url_clean)
+        except Exception:
+            pass
+
+    if local_glob_pattern:
+        matches = glob.glob(local_glob_pattern)
+        if matches and os.path.exists(matches[0]):
+            try:
+                with open(matches[0], "rb") as f:
+                    return f.read(), os.path.basename(matches[0])
+            except Exception:
+                pass
+
+    # Jika di lokal sudah terhapus / berupa URL Google Drive -> ambil dari Drive
+    if url_clean.startswith("http"):
+        fid = extract_drive_file_id(url_clean)
+        if fid:
+            data = download_drive_bytes_cached(fid)
+            if data:
+                return data, f"drive_{fid}"
+        else:
+            try:
+                req = urllib.request.Request(url_clean, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=8) as response:
+                    return response.read(), "downloaded_file"
+            except Exception:
+                pass
+
+    return None, None
+
+def upload_file_handler(uploaded_file, folder_id, filename):
+    os.makedirs("uploads", exist_ok=True)
+    safe_fn = "".join(c for c in filename if c.isalnum() or c in ("_", "-", ".")).rstrip()
+    l_path = f"uploads/{safe_fn}"
+    file_bytes = uploaded_file.getvalue()
+
+    # Simpan salinan lokal sebagai cache cepat
+    try:
+        with open(l_path, "wb") as f:
+            f.write(file_bytes)
+    except Exception:
+        pass
+
+    target_folder = folder_id or DRIVE_UPLOAD_FOLDER_ID
+    if service_drive and target_folder:
+        try:
+            ext_lower = safe_fn.lower()
+            if ext_lower.endswith((".jpg", ".jpeg")):
+                mimetype = "image/jpeg"
+            elif ext_lower.endswith(".png"):
+                mimetype = "image/png"
+            elif ext_lower.endswith(".pdf"):
+                mimetype = "application/pdf"
+            else:
+                mimetype = uploaded_file.type or "application/octet-stream"
+
+            file_metadata = {"name": safe_fn, "parents": [target_folder]}
+            media = MediaIoBaseUpload(io.BytesIO(file_bytes), mimetype=mimetype, resumable=True)
+            f_d = service_drive.files().create(
+                body=file_metadata,
+                media_body=media,
+                fields="id, webViewLink",
+                supportsAllDrives=True
+            ).execute()
+
+            file_id = f_d.get("id")
+            if file_id:
+                try:
+                    service_drive.permissions().create(
+                        fileId=file_id,
+                        body={"role": "reader", "type": "anyone"},
+                        supportsAllDrives=True
+                    ).execute()
+                except Exception:
+                    pass
+                return f_d.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
+        except Exception as e:
+            st.warning(f"⚠️ Gagal upload `{safe_fn}` ke Google Drive: {e}. Sementara memakai path lokal.")
+    else:
+        st.warning("⚠️ Koneksi Google Drive belum aktif. File sementara disimpan di lokal.")
+
+    return l_path
 
 # ---------------------------------------------------------
 # MASTER DISTRIK PERMANEN (SAFE & ROBUST)
@@ -273,27 +415,6 @@ def format_tgl_inggris(dt: date):
     else:
         suffix = {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
     return f"{dt.strftime('%B')} {day}{suffix} {dt.year}"
-
-def upload_file_handler(uploaded_file, folder_id, filename):
-    os.makedirs("uploads", exist_ok=True)
-    safe_fn = "".join(c for c in filename if c.isalnum() or c in ("_", "-", ".")).rstrip()
-    l_path = f"uploads/{safe_fn}"
-    
-    with open(l_path, "wb") as f: 
-        f.write(uploaded_file.getbuffer())
-        
-    if service_drive and folder_id:
-        try:
-            mimetype = "image/jpeg" if safe_fn.lower().endswith(('.jpg', '.jpeg', '.png')) else (uploaded_file.type or "application/octet-stream")
-            file_metadata = {"name": safe_fn, "parents": [folder_id]}
-            from googleapiclient.http import MediaFileUpload
-            media = MediaFileUpload(l_path, mimetype=mimetype, resumable=True)
-            f_d = service_drive.files().create(body=file_metadata, media_body=media, fields="id, webViewLink", supportsAllDrives=True).execute()
-            service_drive.permissions().create(fileId=f_d.get("id"), body={"role": "reader", "type": "anyone"}, supportsAllDrives=True).execute()
-            return f_d.get("webViewLink")
-        except Exception:
-            pass
-    return l_path
 
 PESERTA_LOCAL_DB = "peserta_loa_db.json"
 
@@ -414,12 +535,9 @@ if "loa" in query_params:
 
         foto_url = str(rec.get("url_foto", "")).strip()
         nomor = str(rec.get("nomor_induk", ""))
-        foto_local = ""
-        matches = glob.glob(f"uploads/FOTO_{nomor}*")
-        if matches: foto_local = matches[0]
-        
-        if foto_local and os.path.exists(foto_local):
-            st.image(foto_local, caption=f"Foto {rec['nama']}", width=150)
+        foto_bytes, _ = get_file_bytes_anywhere(foto_url, f"uploads/FOTO_{nomor}*")
+        if foto_bytes:
+            st.image(foto_bytes, caption=f"Foto {rec['nama']}", width=150)
             
     else:
         st.error("❌ **DATA LoA TIDAK DITEMUKAN!**")
@@ -512,7 +630,7 @@ def delete_peserta_trial(no_id):
                 success_cloud = True
                 
         return success_local or success_cloud
-    except Exception as e: 
+    except Exception: 
         return success_local
 
 def generate_nomor_induk(df_all):
@@ -538,13 +656,12 @@ def generate_nomor_loa(df_all, carrier):
 # GENERATOR LIVE PDF TAMPING OVERLAY & QR CODE
 # ---------------------------------------------------------
 def create_pdf_loa(template_path, p, carrier, valid_date_fmt, tgl_terbit_fmt):
-    import os, glob, io, urllib.request
     try:
         existing_pdf = PdfReader(open(template_path, "rb"))
         page = existing_pdf.pages[0]
         orig_w = float(page.mediabox.width)
         orig_h = float(page.mediabox.height)
-    except Exception as e:
+    except Exception:
         return None
 
     a4_w, a4_h = landscape(A4)
@@ -584,30 +701,19 @@ def create_pdf_loa(template_path, p, carrier, valid_date_fmt, tgl_terbit_fmt):
 
     foto_url = str(p.get("url_foto", "")).strip()
     nomor = str(p.get("nomor_induk", ""))
-    foto_local = ""
-    matches = glob.glob(f"uploads/FOTO_{nomor}*")
-    if matches: foto_local = matches[0]
     
     foto_x = a4_w * 0.05
     foto_y = a4_h * 0.28
     foto_w = a4_w * 0.19
     foto_h = a4_h * 0.36
     
-    img_data = None
-    if foto_local and os.path.exists(foto_local): img_data = foto_local
-    elif foto_url.startswith("http"):
+    # Ambil foto dari lokal atau otomatis tarik dari Google Drive via API
+    foto_bytes, _ = get_file_bytes_anywhere(foto_url, f"uploads/FOTO_{nomor}*")
+    if foto_bytes:
         try:
-            direct_url = foto_url
-            if "drive.google.com/file/d/" in foto_url:
-                fid = foto_url.split("/file/d/")[1].split("/")[0]
-                direct_url = f"https://drive.google.com/uc?export=download&id={fid}"
-            req = urllib.request.Request(direct_url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=5) as response: img_data = io.BytesIO(response.read())
-        except Exception: pass
-
-    if img_data:
-        try: can.drawImage(ImageReader(img_data), foto_x, foto_y, width=foto_w, height=foto_h)
-        except: pass 
+            can.drawImage(ImageReader(io.BytesIO(foto_bytes)), foto_x, foto_y, width=foto_w, height=foto_h)
+        except Exception:
+            pass
 
     can.setFont(font_utama, 14) 
     can.drawCentredString(a4_w * 0.62, a4_h * 0.84, f"{no_loa}")
@@ -632,7 +738,6 @@ def create_pdf_loa(template_path, p, carrier, valid_date_fmt, tgl_terbit_fmt):
     
     verify_url = f"https://sjnam-cargo.streamlit.app/Letter_of_Authorization?loa={no_loa}"
     try:
-        import qrcode
         qr = qrcode.QRCode(version=1, error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=4, border=2) 
         qr.add_data(verify_url)
         qr.make(fit=True)
@@ -816,7 +921,7 @@ if sub_menu == "1. Submit Data LoA (Publik)":
             elif not df_all.empty and "nik_emp" in df_all.columns and nik_emp in df_all["nik_emp"].astype(str).values: st.warning("NIK ini sudah terdaftar!")
             else:
                 nomor_induk = generate_nomor_induk(df_all)
-                with st.spinner("Menyimpan berkas pendaftaran..."):
+                with st.spinner("Mengunggah foto & sertifikat ke Google Drive serta menyimpan data..."):
                     ext_foto = os.path.splitext(foto_merah.name)[1] or ".png"
                     ext_cert = os.path.splitext(foto_cert.name)[1] or ".pdf"
                     url_foto = upload_file_handler(foto_merah, FOLDER_FOTO_ID, f"FOTO_{nomor_induk}_{nama}{ext_foto}")
@@ -843,9 +948,7 @@ elif sub_menu == "2. Verifikasi Data Peserta (Admin)":
                 if no_induk not in existing_ids:
                     if service_sheets and SPREADSHEET_ID:
                         try:
-                            
                             rv = [str(p.get(c, ""))[:49000] for c in SHEET_COLUMNS]
-                            # Pastikan target sheet dikunci ke TAB_NAME
                             service_sheets.spreadsheets().values().append(
                                 spreadsheetId=SPREADSHEET_ID,
                                 range=f"{TAB_NAME}!A1",
@@ -884,36 +987,36 @@ elif sub_menu == "2. Verifikasi Data Peserta (Admin)":
                     if btn_a.button("✅ Loloskan", key=f"pass_{p['nomor_induk']}"): update_peserta(p["nomor_induk"], {"status_verifikasi": "Approved", "catatan_admin": catatan}); st.rerun()
                     if btn_b.button("❌ Tolak", key=f"rej_{p['nomor_induk']}"): update_peserta(p["nomor_induk"], {"status_verifikasi": "Rejected", "catatan_admin": catatan}); st.rerun()
                 
-                import glob
                 foto_url = str(p.get("url_foto", "")).strip()
                 lic_url = str(p.get("url_license", "")).strip()
                 nomor = str(p.get("nomor_induk", ""))
-                
-                foto_local = foto_url if os.path.exists(foto_url) else ""
-                if not foto_local:
-                    matches = glob.glob(f"uploads/FOTO_{nomor}*")
-                    if matches: foto_local = matches[0]
+                safe_nama_dl = "".join(c for c in str(p.get("nama", "Peserta")) if c.isalnum() or c in ("_", "-")).strip()
 
-                if foto_local and os.path.exists(foto_local):
-                    st.image(foto_local, caption="Foto Peserta", width=150)
-                    with open(foto_local, "rb") as f_foto:
-                        st.download_button(label="📥 Download Foto Peserta", data=f_foto.read(), file_name=os.path.basename(foto_local), key=f"dl_foto_{nomor}")
-                else:
-                    if foto_url.startswith("http"):
+                col_doc1, col_doc2 = st.columns(2)
+                with col_doc1:
+                    foto_bytes, foto_fn = get_file_bytes_anywhere(foto_url, f"uploads/FOTO_{nomor}*")
+                    if foto_bytes:
+                        try:
+                            st.image(foto_bytes, caption="Foto Peserta", width=150)
+                        except Exception:
+                            pass
+                        dl_name_foto = foto_fn if (foto_fn and not foto_fn.startswith("drive_")) else f"FOTO_{nomor}_{safe_nama_dl}.png"
+                        st.download_button(label="📥 Download Foto Peserta", data=foto_bytes, file_name=dl_name_foto, key=f"dl_foto_{nomor}")
+                        if foto_url.startswith("http"):
+                            st.markdown(f"🔗 [Buka Foto di Google Drive]({foto_url})")
+                    elif foto_url.startswith("http"):
                         st.markdown(f"**Foto Peserta:** [Buka di Google Drive]({foto_url})")
                     else:
                         st.caption(f"Path Foto: `{foto_url}` (Tidak ditemukan di lokal)")
 
-                lic_local = lic_url if os.path.exists(lic_url) else ""
-                if not lic_local:
-                    matches = glob.glob(f"uploads/CERT_{nomor}*")
-                    if matches: lic_local = matches[0]
-
-                if lic_local and os.path.exists(lic_local):
-                    with open(lic_local, "rb") as f_pdf:
-                        st.download_button(label="📥 Download Sertifikat / Lisensi DG", data=f_pdf.read(), file_name=os.path.basename(lic_local), key=f"dl_cert_{nomor}")
-                else:
-                    if lic_url.startswith("http"):
+                with col_doc2:
+                    lic_bytes, lic_fn = get_file_bytes_anywhere(lic_url, f"uploads/CERT_{nomor}*")
+                    if lic_bytes:
+                        dl_name_lic = lic_fn if (lic_fn and not lic_fn.startswith("drive_")) else f"CERT_{nomor}_{safe_nama_dl}.pdf"
+                        st.download_button(label="📥 Download Sertifikat / Lisensi DG", data=lic_bytes, file_name=dl_name_lic, key=f"dl_cert_{nomor}")
+                        if lic_url.startswith("http"):
+                            st.markdown(f"🔗 [Buka Sertifikat di Google Drive]({lic_url})")
+                    elif lic_url.startswith("http"):
                         st.markdown(f"**Sertifikat DG:** [Buka di Google Drive]({lic_url})")
                     else:
                         st.caption(f"Path Sertifikat: `{lic_url}` (Tidak ditemukan di lokal)")
@@ -980,7 +1083,6 @@ elif sub_menu == "3. Ujian Penilaian Kompetensi LoA (Publik)":
                                         skor_benar = sum(4 for q in SOAL_UJIAN_RESMI if answers[q["no"]] == q["a"])
                                         tgl_skrg = date.today()
                                         
-                                        # Simpan jawaban asli peserta ke database format JSON
                                         ans_json = json.dumps({str(k): str(v) for k, v in answers.items()})
                                         
                                         if skor_benar >= 80:
@@ -1077,7 +1179,6 @@ elif sub_menu == "4. Laporan Evaluasi Assessment":
         selected_distrik_ujian = st.selectbox("Pilih Distrik untuk Unduh Lembar Ujian:", st.session_state.db_distrik, key="zip_ujian_sel")
         if st.button("🗂️ Generate & Download ZIP Lembar Ujian"):
             import zipfile
-            # Filter hanya peserta yang sudah memiliki nilai/status ujian selain "Belum Ujian"
             df_ujian_dist = df_all[(df_all["distrik"].astype(str).str.strip() == selected_distrik_ujian.strip()) & (df_all["status_ujian"].astype(str).str.lower().isin(["lulus", "tidak lulus"]))]
             
             if df_ujian_dist.empty:
