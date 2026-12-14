@@ -922,7 +922,7 @@ if sub_menu == "1. Submit Data LoA (Publik)":
                     url_license = upload_file_handler(foto_cert, FOLDER_LICENSE_ID, f"CERT_{nomor_induk}_{nama}{ext_cert}")
                     record_baru = {"nomor_induk": nomor_induk, "nama": nama, "nik_emp": nik_emp, "jabatan": jabatan, "kategori": kategori, "role": role_dg, "perusahaan": perusahaan, "no_hp": no_hp, "distrik": distrik, "exp_dg_cert": str(exp_dg_cert), "url_foto": url_foto, "url_license": url_license, "tgl_submit": str(date.today()), "status_verifikasi": "Pending", "catatan_admin": "", "status_ujian": "Belum Ujian", "nilai": 0, "tgl_ujian": "", "loa_valid_until": "", "no_loa_in": "", "no_loa_sj": "", "jawaban_ujian": ""}
                     if save_new_peserta(record_baru):
-                        st.success("✅ Berkas berhasil terkirim & tersimpan di Google Drive!")
+                        st.success("✅ Berkas berhasil terkirim")
                         st.info(f"🎫 Nomor Induk Resmi Anda: **{nomor_induk}**. Harap dicatat!")
                         st.cache_data.clear()
 
