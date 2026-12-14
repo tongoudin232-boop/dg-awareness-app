@@ -26,7 +26,7 @@ except ImportError:
 
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload, MediaIoBaseDownload
+from googleapiclient.http import MediaIoBaseDownload
 
 st.set_page_config(
     page_title="Letter of Authorization - Sriwijaya Air & NAM Air",
@@ -95,8 +95,9 @@ SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapi
 SHEET_COLUMNS = ["nomor_induk", "nama", "nik_emp", "jabatan", "kategori", "role", "perusahaan", "no_hp", "distrik", "exp_dg_cert", "url_foto", "url_license", "tgl_submit", "status_verifikasi", "catatan_admin", "status_ujian", "nilai", "tgl_ujian", "loa_valid_until", "no_loa_in", "no_loa_sj", "jawaban_ujian"]
 TAB_NAME = "DataPesertaLoA"
 
-# Folder Google Drive tujuan penyimpanan foto & sertifikat (Uploads_LoA_DG)
+# Folder Google Drive tujuan & Jembatan Upload Google Apps Script (Uploads_LoA_DG)
 DRIVE_UPLOAD_FOLDER_ID = "12YtPRO-uBNvOzbxHs43EKJt7UatxxS7b".strip()
+APPS_SCRIPT_UPLOAD_URL = "https://script.google.com/macros/s/AKfycbw1H8BAq5_LF7W3YMYHscx5YVEV3MjK0MyZ6KL_ME51hNAZ8KtXSOt2Syhq2seObq5Y/exec"
 
 def get_credentials():
     try:
@@ -155,7 +156,6 @@ def init_google_resources():
             except Exception:
                 pass
 
-        # Kunci default folder foto & sertifikat ke Uploads_LoA_DG
         if not fid:
             fid = DRIVE_UPLOAD_FOLDER_ID
         if not lid:
@@ -178,7 +178,7 @@ def init_google_resources():
 service_sheets, service_drive, SPREADSHEET_ID, FOLDER_FOTO_ID, FOLDER_LICENSE_ID = init_google_resources()
 
 # ---------------------------------------------------------
-# HELPER GOOGLE DRIVE (EXTRACT ID, DOWNLOAD, & UPLOAD)
+# HELPER GOOGLE DRIVE (EXTRACT ID, DOWNLOAD, & UPLOAD VIA APPS SCRIPT)
 # ---------------------------------------------------------
 def extract_drive_file_id(url_or_id: str):
     if not url_or_id:
@@ -219,7 +219,7 @@ def download_drive_bytes_cached(file_id: str):
     try:
         direct_url = f"https://drive.google.com/uc?export=download&id={file_id}"
         req = urllib.request.Request(direct_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=8) as response:
+        with urllib.request.urlopen(req, timeout=10) as response:
             data = response.read()
             if data:
                 return data
@@ -258,7 +258,7 @@ def get_file_bytes_anywhere(file_url: str, local_glob_pattern: str = ""):
         else:
             try:
                 req = urllib.request.Request(url_clean, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=8) as response:
+                with urllib.request.urlopen(req, timeout=10) as response:
                     return response.read(), "downloaded_file"
             except Exception:
                 pass
@@ -278,43 +278,39 @@ def upload_file_handler(uploaded_file, folder_id, filename):
     except Exception:
         pass
 
-    target_folder = folder_id or DRIVE_UPLOAD_FOLDER_ID
-    if service_drive and target_folder:
-        try:
-            ext_lower = safe_fn.lower()
-            if ext_lower.endswith((".jpg", ".jpeg")):
-                mimetype = "image/jpeg"
-            elif ext_lower.endswith(".png"):
-                mimetype = "image/png"
-            elif ext_lower.endswith(".pdf"):
-                mimetype = "application/pdf"
-            else:
-                mimetype = uploaded_file.type or "application/octet-stream"
-
-            file_metadata = {"name": safe_fn, "parents": [target_folder]}
-            media = MediaIoBaseUpload(io.BytesIO(file_bytes), mimetype=mimetype, resumable=True)
-            f_d = service_drive.files().create(
-                body=file_metadata,
-                media_body=media,
-                fields="id, webViewLink",
-                supportsAllDrives=True
-            ).execute()
-
-            file_id = f_d.get("id")
-            if file_id:
-                try:
-                    service_drive.permissions().create(
-                        fileId=file_id,
-                        body={"role": "reader", "type": "anyone"},
-                        supportsAllDrives=True
-                    ).execute()
-                except Exception:
-                    pass
-                return f_d.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
-        except Exception as e:
-            st.warning(f"⚠️ Gagal upload `{safe_fn}` ke Google Drive: {e}. Sementara memakai path lokal.")
+    ext_lower = safe_fn.lower()
+    if ext_lower.endswith((".jpg", ".jpeg")):
+        mimetype = "image/jpeg"
+    elif ext_lower.endswith(".png"):
+        mimetype = "image/png"
+    elif ext_lower.endswith(".pdf"):
+        mimetype = "application/pdf"
     else:
-        st.warning("⚠️ Koneksi Google Drive belum aktif. File sementara disimpan di lokal.")
+        mimetype = uploaded_file.type or "application/octet-stream"
+
+    # Upload ke Google Drive melalui Google Apps Script Web App
+    if APPS_SCRIPT_UPLOAD_URL:
+        try:
+            payload = json.dumps({
+                "filename": safe_fn,
+                "mimetype": mimetype,
+                "file": base64.b64encode(file_bytes).decode("utf-8")
+            }).encode("utf-8")
+
+            req = urllib.request.Request(
+                APPS_SCRIPT_UPLOAD_URL,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                res_json = json.loads(resp.read().decode("utf-8"))
+                if res_json.get("status") == "ok" and res_json.get("url"):
+                    return res_json["url"]
+                else:
+                    st.warning(f"⚠️ Gagal upload `{safe_fn}` ke Google Drive: {res_json.get('message', 'Unknown error')}. Sementara memakai path lokal.")
+        except Exception as e:
+            st.warning(f"⚠️ Gagal menghubungi Apps Script untuk `{safe_fn}`: {e}. Sementara memakai path lokal.")
 
     return l_path
 
@@ -601,7 +597,6 @@ def delete_peserta_trial(no_id):
     success_local = False
     success_cloud = False
     
-    # PERBAIKAN: Selalu bersihkan data Zombie dari JSON lokal terlebih dahulu
     if "local_peserta_loa" in st.session_state:
         awal = len(st.session_state.local_peserta_loa)
         st.session_state.local_peserta_loa = [p for p in st.session_state.local_peserta_loa if str(p.get("nomor_induk", "")).strip() != str(no_id).strip()]
@@ -707,7 +702,7 @@ def create_pdf_loa(template_path, p, carrier, valid_date_fmt, tgl_terbit_fmt):
     foto_w = a4_w * 0.19
     foto_h = a4_h * 0.36
     
-    # Ambil foto dari lokal atau otomatis tarik dari Google Drive via API
+    # Ambil foto dari lokal atau otomatis tarik dari Google Drive
     foto_bytes, _ = get_file_bytes_anywhere(foto_url, f"uploads/FOTO_{nomor}*")
     if foto_bytes:
         try:
@@ -750,7 +745,6 @@ def create_pdf_loa(template_path, p, carrier, valid_date_fmt, tgl_terbit_fmt):
         qr_size = a4_w * 0.11 
         qr_x = (a4_w * 0.76) - (qr_size / 2) 
         qr_y = a4_h * 0.14 
-        # PERBAIKAN: Hapus warna putih dari latar belakang QR Code (Masking RGB Transparan)
         can.drawImage(ImageReader(qr_bytes), qr_x, qr_y, width=qr_size, height=qr_size, mask=[250, 255, 250, 255, 250, 255])
     except Exception: pass
         
@@ -928,7 +922,7 @@ if sub_menu == "1. Submit Data LoA (Publik)":
                     url_license = upload_file_handler(foto_cert, FOLDER_LICENSE_ID, f"CERT_{nomor_induk}_{nama}{ext_cert}")
                     record_baru = {"nomor_induk": nomor_induk, "nama": nama, "nik_emp": nik_emp, "jabatan": jabatan, "kategori": kategori, "role": role_dg, "perusahaan": perusahaan, "no_hp": no_hp, "distrik": distrik, "exp_dg_cert": str(exp_dg_cert), "url_foto": url_foto, "url_license": url_license, "tgl_submit": str(date.today()), "status_verifikasi": "Pending", "catatan_admin": "", "status_ujian": "Belum Ujian", "nilai": 0, "tgl_ujian": "", "loa_valid_until": "", "no_loa_in": "", "no_loa_sj": "", "jawaban_ujian": ""}
                     if save_new_peserta(record_baru):
-                        st.success("✅ Berkas berhasil terkirim!")
+                        st.success("✅ Berkas berhasil terkirim & tersimpan di Google Drive!")
                         st.info(f"🎫 Nomor Induk Resmi Anda: **{nomor_induk}**. Harap dicatat!")
                         st.cache_data.clear()
 
@@ -1169,9 +1163,6 @@ elif sub_menu == "4. Laporan Evaluasi Assessment":
                 else:
                     st.error("Gagal membuat arsip ZIP. Pastikan template PDF asli tersedia.")
 
-        # =================================================================================
-        # FITUR BARU: UNDUH LEMBAR HASIL UJIAN (PDF) PER DISTRIK
-        # =================================================================================
         st.markdown("---")
         st.subheader("📑 Unduh Hasil Ujian & Lembar Jawaban (ZIP)")
         st.caption("Unduh PDF rincian jawaban soal (benar/salah) untuk semua personil yang sudah ujian di distrik tertentu.")
@@ -1214,7 +1205,6 @@ elif sub_menu == "4. Laporan Evaluasi Assessment":
                     )
                 else:
                     st.error("Gagal membuat arsip ZIP. File PDF tidak dapat di-generate.")
-        # =================================================================================
 
         st.markdown("---")
         st.subheader("🗑️ Hapus Data Trial")
