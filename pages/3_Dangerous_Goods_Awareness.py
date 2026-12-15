@@ -5,7 +5,14 @@ from dateutil.relativedelta import relativedelta
 import io
 import os
 import zipfile
+import json
+import random
+import string
 
+from google.oauth2.service_account import Credentials
+from googleapiclient.discovery import build
+
+import database as db_mod
 from database import (
     save_training_record,
     get_districts,
@@ -84,6 +91,135 @@ st.markdown(
     """,
     unsafe_allow_html=True
 )
+
+# ==================== KONTROL LOCK/UNLOCK & TOKEN SESI (GOOGLE SHEETS) ====================
+EXAM_CONFIG_TAB_DG = "Exam_Config_DG"
+EXAM_CONFIG_LOCAL_DG = "exam_config_dg.json"
+
+@st.cache_resource(show_spinner=False)
+def _get_dg_sheets_client():
+    existing_svc = getattr(db_mod, "service_sheets", None)
+    existing_sid = getattr(db_mod, "SPREADSHEET_ID", None)
+    if existing_svc and existing_sid:
+        return existing_svc, str(existing_sid).strip()
+
+    try:
+        creds_info = dict(st.secrets["gcp_service_account"]) if "gcp_service_account" in st.secrets else dict(st.secrets)
+        if not creds_info or "private_key" not in creds_info:
+            return None, None
+        creds_info["private_key"] = str(creds_info["private_key"]).replace("\\n", "\n").replace("\n", "\n").strip()
+        scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive.readonly"]
+        creds = Credentials.from_service_account_info(creds_info, scopes=scopes)
+        s_sht = build("sheets", "v4", credentials=creds, cache_discovery=False)
+
+        sid = ""
+        if "google_drive" in st.secrets:
+            sid = str(st.secrets["google_drive"].get("spreadsheet_id", "")).strip()
+        if not sid:
+            s_drv = build("drive", "v3", credentials=creds, cache_discovery=False)
+            res = s_drv.files().list(
+                pageSize=5,
+                q="name = 'DG_Awareness_Database' and mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false",
+                fields="files(id, name)"
+            ).execute()
+            files = res.get("files", [])
+            if files:
+                sid = files[0]["id"]
+        return (s_sht, sid) if sid else (None, None)
+    except Exception:
+        return None, None
+
+def _save_local_exam_cfg_dg(cfg: dict):
+    try:
+        with open(EXAM_CONFIG_LOCAL_DG, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+def _load_local_exam_cfg_dg() -> dict:
+    if os.path.exists(EXAM_CONFIG_LOCAL_DG):
+        try:
+            with open(EXAM_CONFIG_LOCAL_DG, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and "status" in data:
+                    return data
+        except Exception:
+            pass
+    return {"status": "LOCKED", "token": "DG2026", "updated_at": ""}
+
+@st.cache_data(ttl=15, show_spinner=False)
+def get_exam_config_dg() -> dict:
+    s_sht, sid = _get_dg_sheets_client()
+    if s_sht and sid:
+        try:
+            sm = s_sht.spreadsheets().get(spreadsheetId=sid).execute()
+            s_names = [s["properties"]["title"] for s in sm.get("sheets", [])]
+            if EXAM_CONFIG_TAB_DG not in s_names:
+                s_sht.spreadsheets().batchUpdate(
+                    spreadsheetId=sid,
+                    body={"requests": [{"addSheet": {"properties": {"title": EXAM_CONFIG_TAB_DG}}}]}
+                ).execute()
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                default_cfg = {"status": "LOCKED", "token": "DG2026", "updated_at": now_str}
+                s_sht.spreadsheets().values().update(
+                    spreadsheetId=sid,
+                    range=f"{EXAM_CONFIG_TAB_DG}!A1:C2",
+                    valueInputOption="USER_ENTERED",
+                    body={"values": [["status", "token", "updated_at"], ["LOCKED", "DG2026", now_str]]}
+                ).execute()
+                _save_local_exam_cfg_dg(default_cfg)
+                return default_cfg
+
+            res = s_sht.spreadsheets().values().get(
+                spreadsheetId=sid,
+                range=f"{EXAM_CONFIG_TAB_DG}!A1:C2"
+            ).execute()
+            vals = res.get("values", [])
+            if len(vals) >= 2 and len(vals[1]) >= 1:
+                row = vals[1]
+                status_val = str(row[0]).strip().upper() if len(row) > 0 and str(row[0]).strip() else "LOCKED"
+                token_val = str(row[1]).strip().upper() if len(row) > 1 and str(row[1]).strip() else "DG2026"
+                upd_val = str(row[2]).strip() if len(row) > 2 else ""
+                cfg = {"status": status_val, "token": token_val, "updated_at": upd_val}
+                _save_local_exam_cfg_dg(cfg)
+                return cfg
+        except Exception:
+            pass
+    return _load_local_exam_cfg_dg()
+
+def save_exam_config_dg(status: str, token: str) -> bool:
+    clean_status = "UNLOCKED" if str(status).strip().upper() == "UNLOCKED" else "LOCKED"
+    clean_token = "".join(c for c in str(token).strip().upper() if c.isalnum()) or "DG2026"
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cfg = {"status": clean_status, "token": clean_token, "updated_at": now_str}
+    _save_local_exam_cfg_dg(cfg)
+
+    s_sht, sid = _get_dg_sheets_client()
+    ok = False
+    if s_sht and sid:
+        try:
+            sm = s_sht.spreadsheets().get(spreadsheetId=sid).execute()
+            s_names = [s["properties"]["title"] for s in sm.get("sheets", [])]
+            if EXAM_CONFIG_TAB_DG not in s_names:
+                s_sht.spreadsheets().batchUpdate(
+                    spreadsheetId=sid,
+                    body={"requests": [{"addSheet": {"properties": {"title": EXAM_CONFIG_TAB_DG}}}]}
+                ).execute()
+            s_sht.spreadsheets().values().update(
+                spreadsheetId=sid,
+                range=f"{EXAM_CONFIG_TAB_DG}!A1:C2",
+                valueInputOption="USER_ENTERED",
+                body={"values": [["status", "token", "updated_at"], [clean_status, clean_token, now_str]]}
+            ).execute()
+            ok = True
+        except Exception as e:
+            st.error(f"Gagal menyimpan konfigurasi ke Google Sheets: {e}")
+    get_exam_config_dg.clear()
+    return ok
+
+def _generate_random_token(prefix="DG"):
+    chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    return f"{prefix}{''.join(random.choices(chars, k=4))}"
 
 # Inisialisasi Session State Login Instruktur
 if "is_instructor" not in st.session_state:
@@ -225,6 +361,20 @@ if st.session_state["is_instructor"]:
     selected_menu = st.sidebar.radio("Navigasi Menu", menu_options, index=cur_idx)
     st.session_state["current_page"] = selected_menu
 
+    # Indikator & Tombol Cepat Lock/Unlock di Sidebar Instruktur
+    st.sidebar.markdown("---")
+    exam_cfg_sb = get_exam_config_dg()
+    if exam_cfg_sb.get("status") == "UNLOCKED":
+        st.sidebar.success(f"🟢 **Ujian DIBUKA**\n\nToken Sesi: `{exam_cfg_sb.get('token', '-')}`")
+        if st.sidebar.button("🔒 Kunci Ujian Sekarang", use_container_width=True, key="sb_lock_dg"):
+            save_exam_config_dg("LOCKED", exam_cfg_sb.get("token", "DG2026"))
+            st.rerun()
+    else:
+        st.sidebar.warning("🔴 **Ujian DIKUNCI**")
+        if st.sidebar.button("🔓 Buka Ujian (Pakai Token Aktif)", use_container_width=True, key="sb_unlock_dg"):
+            save_exam_config_dg("UNLOCKED", exam_cfg_sb.get("token", "DG2026"))
+            st.rerun()
+
     st.sidebar.markdown("---")
     if st.sidebar.button("🔒 Logout Instruktur"):
         st.session_state["is_instructor"] = False
@@ -299,199 +449,292 @@ elif menu == "Ujian DG Awareness":
 
     st.markdown("<hr style='margin-top: -5px; margin-bottom: 25px; border: 1px solid #E0E0E0;'>", unsafe_allow_html=True)
 
-    with st.expander("📋 Syarat & Ketentuan Kelulusan", expanded=True):
-        st.write("""
-        - **Durasi Training:** 8 Jam (1 Hari)
-        - **Jumlah Soal:** 25 Pilihan Ganda (Bobot 4 Poin/Soal)
-        - **Passing Grade Kelulusan:** ≥ 80 Poin (Minimal 20 Jawaban Benar)
-        - Peserta yang lulus langsung memperoleh **2 Sertifikat Resmi** (Sriwijaya Air & NAM Air).
-        """)
+    exam_cfg = get_exam_config_dg()
+    is_unlocked = (exam_cfg.get("status", "LOCKED") == "UNLOCKED")
+    active_token = str(exam_cfg.get("token", "DG2026")).strip().upper()
 
-    if 'exam_result' in st.session_state:
-        res = st.session_state['exam_result']
-        if res['passed']:
-            st.balloons()
-            st.success(f"🎉 SELAMAT! Anda dinyatakan **LULUS** dengan Nilai: **{res['score']} / 100** (Benar: {res['correct_count']}/25).")
-            st.subheader("Unduh Sertifikat Kelulusan")
-            col_d1, col_d2 = st.columns(2)
-            with col_d1:
-                st.download_button(
-                    label="📥 Unduh Sertifikat Sriwijaya Air (SJ)",
-                    data=res['pdf_sj'],
-                    file_name=f"Sertifikat_SJ_{res['full_name'].replace(' ', '_')}.pdf",
-                    mime="application/pdf",
-                    use_container_width=True,
-                    key="btn_download_sj"
-                )
-            with col_d2:
-                st.download_button(
-                    label="📥 Unduh Sertifikat NAM Air (IN)",
-                    data=res['pdf_in'],
-                    file_name=f"Sertifikat_IN_{res['full_name'].replace(' ', '_')}.pdf",
-                    mime="application/pdf",
-                    use_container_width=True,
-                    key="btn_download_in"
-                )
-            st.info("ℹ️ Data ujian Anda telah resmi tersimpan. Silakan simpan dan unduh dokumen sertifikat di atas.")
+    if st.session_state["is_instructor"]:
+        st.info(f"ℹ️ **Mode Preview Instruktur:** Status ujian publik saat ini **{exam_cfg.get('status', 'LOCKED')}** | Token Sesi Aktif: **`{active_token}`**")
+
+    # Jika peserta publik & belum ada hasil ujian di sesi ini -> cek Lock & Token Sesi
+    can_access_exam = True
+    if not st.session_state["is_instructor"] and 'exam_result' not in st.session_state:
+        if not is_unlocked:
+            can_access_exam = False
+            st.error("🔒 **AKSES UJIAN SEDANG DIKUNCI (CLOSED)**")
+            st.warning(
+                "Menu ujian hanya dibuka oleh Instruktur pada saat sesi pelatihan (training) berlangsung.\n\n"
+                "Silakan pelajari terlebih dahulu **Modul Materi DG Awareness** atau tunggu instruksi pembukaan sesi dari Instruktur."
+            )
+            if st.button("🔄 Cek Status Ujian Sekarang", type="primary", key="btn_recheck_lock_dg"):
+                get_exam_config_dg.clear()
+                st.rerun()
         else:
-            st.error(f"MOHON MAAF, Anda dinyatakan **BELUM LULUS** dengan Nilai: **{res['score']} / 100** (Benar: {res['correct_count']}/25). Passing grade: 80.")
-            if st.button("🔄 Ulangi Ujian", type="primary"):
-                del st.session_state['exam_result']
-                st.rerun()
+            verified_tok = str(st.session_state.get("verified_token_dg", "")).strip().upper()
+            if verified_tok != active_token or not active_token:
+                can_access_exam = False
+                st.info("🔑 **Verifikasi Token Sesi Pelatihan** — Masukkan kode token yang diberikan oleh Instruktur pada sesi hari ini untuk membuka soal ujian.")
+                with st.form("form_verify_token_dg"):
+                    input_tok = st.text_input("Masukkan Token Sesi:", placeholder="Contoh: DG2026").strip().upper()
+                    c_tok1, c_tok2 = st.columns([2, 1])
+                    with c_tok1:
+                        btn_tok_submit = st.form_submit_button("✅ Masuk ke Lembar Ujian", type="primary", use_container_width=True)
+                    with c_tok2:
+                        btn_tok_refresh = st.form_submit_button("🔄 Refresh Status", use_container_width=True)
 
-    else:
-        st.subheader("1. Data Diri Peserta")
-        col1, col2 = st.columns(2)
-        with col1:
-            full_name = st.text_input("Nama Lengkap*")
-            nik = st.text_input("NIK / Employee ID*")
-            phone = st.text_input("No. Handphone / WhatsApp*")
+                if btn_tok_refresh:
+                    get_exam_config_dg.clear()
+                    st.rerun()
 
-            job_role_selected = st.selectbox(
-                "Jabatan / Unit Kerja*",
-                options=JOB_ROLES,
-                index=None,
-                placeholder="-- Pilih Jabatan / Unit Kerja --"
-            )
-
-            if job_role_selected == "Lainnya":
-                custom_role = st.text_input("Sebutkan Jabatan / Unit Kerja Anda*")
-                job_role = custom_role.strip()
-            else:
-                job_role = job_role_selected if job_role_selected else ""
-
-        with col2:
-            company = st.text_input("Perusahaan*")
-            dist_df = get_districts()
-            dist_options = (dist_df['code'] + " - " + dist_df['name']).tolist() if not dist_df.empty else []
-
-            selected_dist = st.selectbox(
-                "Distrik Penugasan*",
-                options=dist_options,
-                index=None,
-                placeholder="-- Pilih Distrik Penugasan --"
-            )
-            training_date = st.date_input("Tanggal Pelaksanaan Training", date.today(), format="DD/MM/YYYY")
-
-        st.subheader("2. Lembar Soal Ujian (25 Soal)")
-
-        with st.form("exam_form"):
-            user_answers = {}
-            for i, q in enumerate(QUESTIONS):
-                st.markdown(f"**Soal {i+1}:** {q['question']}")
-                user_answers[i] = st.radio(
-                    f"Pilih jawaban untuk nomor {i+1}:",
-                    options=q['options'],
-                    key=f"q_{i}",
-                    index=None
-                )
-                st.write("")
-
-            submit_btn = st.form_submit_button("Submit Jawaban & Evaluasi Nilai", type="primary")
-
-        if submit_btn:
-            if not full_name or not nik or not phone or not company or not selected_dist or not job_role:
-                st.error("Mohon lengkapi seluruh kolom Data Diri Peserta (termasuk Distrik dan Jabatan) sebelum submit!")
-            elif any(user_answers[i] is None for i in range(len(QUESTIONS))):
-                st.warning("Pastikan seluruh 25 soal telah dijawab!")
-            else:
-                with st.spinner("Sedang memproses evaluasi nilai dan menyimpan sertifikat..."):
-                    correct_count = 0
-                    for i, q in enumerate(QUESTIONS):
-                        selected_val = user_answers[i]
-                        raw_ans = q['answer']
-                        if isinstance(raw_ans, int):
-                            correct_val = q['options'][raw_ans]
-                        else:
-                            correct_val = str(raw_ans)
-
-                        if str(selected_val).strip().lower() == str(correct_val).strip().lower():
-                            correct_count += 1
-
-                    score = correct_count * 4
-
-                    dist_parts = selected_dist.split(" - ", 1)
-                    dist_code = dist_parts[0].strip()
-                    dist_name = dist_parts[1].strip() if len(dist_parts) > 1 else ""
-
-                    passed = score >= 80
-                    clean_phone_str = str(phone).strip()
-
-                    if passed:
-                        cert_no_sj = get_next_cert_number("SJ")
-                        cert_no_in = get_next_cert_number("IN")
-                        exp_date = (training_date + relativedelta(months=24)).strftime("%Y-%m-%d")
-
-                        record_payload = {
-                            'training_date': str(training_date),
-                            'full_name': full_name.strip(),
-                            'nik': nik.strip(),
-                            'phone': clean_phone_str,
-                            'job_role': job_role.strip(),
-                            'company': company.strip(),
-                            'district': dist_code,
-                            'district_name': dist_name,
-                            'score': score,
-                            'status': 'LULUS',
-                            'cert_no_sj': cert_no_sj,
-                            'cert_no_in': cert_no_in,
-                            'expiry_date': exp_date
-                        }
-                        saved = save_training_record(record_payload)
-
-                        if not saved:
-                            st.warning("Data Anda sudah tercatat sebelumnya. Menampilkan sertifikat yang telah diterbitkan...")
-
-                        pdf_sj = generate_certificate(
-                            airline="SJ",
-                            cert_no=cert_no_sj,
-                            name=full_name.strip(),
-                            training_date_str=str(training_date)
-                        )
-
-                        pdf_in = generate_certificate(
-                            airline="IN",
-                            cert_no=cert_no_in,
-                            name=full_name.strip(),
-                            training_date_str=str(training_date)
-                        )
-
-                        st.session_state['exam_result'] = {
-                            'passed': True,
-                            'score': score,
-                            'correct_count': correct_count,
-                            'full_name': full_name.strip(),
-                            'pdf_sj': pdf_sj,
-                            'pdf_in': pdf_in
-                        }
+                if btn_tok_submit:
+                    get_exam_config_dg.clear()
+                    latest_cfg = get_exam_config_dg()
+                    latest_tok = str(latest_cfg.get("token", "")).strip().upper()
+                    if latest_cfg.get("status") != "UNLOCKED":
+                        st.error("🔒 Maaf, sesi ujian baru saja dikunci oleh Instruktur.")
+                    elif input_tok and input_tok == latest_tok:
+                        st.session_state["verified_token_dg"] = latest_tok
+                        st.success("✅ Token valid! Membuka lembar ujian...")
+                        st.rerun()
                     else:
-                        record_payload = {
-                            'training_date': str(training_date),
-                            'full_name': full_name.strip(),
-                            'nik': nik.strip(),
-                            'phone': clean_phone_str,
-                            'job_role': job_role.strip(),
-                            'company': company.strip(),
-                            'district': dist_code,
-                            'district_name': dist_name,
-                            'score': score,
-                            'status': 'TIDAK LULUS',
-                            'cert_no_sj': '-',
-                            'cert_no_in': '-',
-                            'expiry_date': '-'
-                        }
-                        save_training_record(record_payload)
-                        st.session_state['exam_result'] = {
-                            'passed': False,
-                            'score': score,
-                            'correct_count': correct_count
-                        }
-                st.rerun()
+                        st.error("❌ Token sesi tidak valid! Pastikan Anda memasukkan kode token yang benar dari Instruktur.")
+
+    if can_access_exam:
+        with st.expander("📋 Syarat & Ketentuan Kelulusan", expanded=True):
+            st.write("""
+            - **Durasi Training:** 8 Jam (1 Hari)
+            - **Jumlah Soal:** 25 Pilihan Ganda (Bobot 4 Poin/Soal)
+            - **Passing Grade Kelulusan:** ≥ 80 Poin (Minimal 20 Jawaban Benar)
+            - Peserta yang lulus langsung memperoleh **2 Sertifikat Resmi** (Sriwijaya Air & NAM Air).
+            """)
+
+        if 'exam_result' in st.session_state:
+            res = st.session_state['exam_result']
+            if res['passed']:
+                st.balloons()
+                st.success(f"🎉 SELAMAT! Anda dinyatakan **LULUS** dengan Nilai: **{res['score']} / 100** (Benar: {res['correct_count']}/25).")
+                st.subheader("Unduh Sertifikat Kelulusan")
+                col_d1, col_d2 = st.columns(2)
+                with col_d1:
+                    st.download_button(
+                        label="📥 Unduh Sertifikat Sriwijaya Air (SJ)",
+                        data=res['pdf_sj'],
+                        file_name=f"Sertifikat_SJ_{res['full_name'].replace(' ', '_')}.pdf",
+                        mime="application/pdf",
+                        use_container_width=True,
+                        key="btn_download_sj"
+                    )
+                with col_d2:
+                    st.download_button(
+                        label="📥 Unduh Sertifikat NAM Air (IN)",
+                        data=res['pdf_in'],
+                        file_name=f"Sertifikat_IN_{res['full_name'].replace(' ', '_')}.pdf",
+                        mime="application/pdf",
+                        use_container_width=True,
+                        key="btn_download_in"
+                    )
+                st.info("ℹ️ Data ujian Anda telah resmi tersimpan. Silakan simpan dan unduh dokumen sertifikat di atas.")
+            else:
+                st.error(f"MOHON MAAF, Anda dinyatakan **BELUM LULUS** dengan Nilai: **{res['score']} / 100** (Benar: {res['correct_count']}/25). Passing grade: 80.")
+                if st.button("🔄 Ulangi Ujian", type="primary"):
+                    del st.session_state['exam_result']
+                    st.rerun()
+
+        else:
+            st.subheader("1. Data Diri Peserta")
+            col1, col2 = st.columns(2)
+            with col1:
+                full_name = st.text_input("Nama Lengkap*")
+                nik = st.text_input("NIK / Employee ID*")
+                phone = st.text_input("No. Handphone / WhatsApp*")
+
+                job_role_selected = st.selectbox(
+                    "Jabatan / Unit Kerja*",
+                    options=JOB_ROLES,
+                    index=None,
+                    placeholder="-- Pilih Jabatan / Unit Kerja --"
+                )
+
+                if job_role_selected == "Lainnya":
+                    custom_role = st.text_input("Sebutkan Jabatan / Unit Kerja Anda*")
+                    job_role = custom_role.strip()
+                else:
+                    job_role = job_role_selected if job_role_selected else ""
+
+            with col2:
+                company = st.text_input("Perusahaan*")
+                dist_df = get_districts()
+                dist_options = (dist_df['code'] + " - " + dist_df['name']).tolist() if not dist_df.empty else []
+
+                selected_dist = st.selectbox(
+                    "Distrik Penugasan*",
+                    options=dist_options,
+                    index=None,
+                    placeholder="-- Pilih Distrik Penugasan --"
+                )
+                training_date = st.date_input("Tanggal Pelaksanaan Training", date.today(), format="DD/MM/YYYY")
+
+            st.subheader("2. Lembar Soal Ujian (25 Soal)")
+
+            with st.form("exam_form"):
+                user_answers = {}
+                for i, q in enumerate(QUESTIONS):
+                    st.markdown(f"**Soal {i+1}:** {q['question']}")
+                    user_answers[i] = st.radio(
+                        f"Pilih jawaban untuk nomor {i+1}:",
+                        options=q['options'],
+                        key=f"q_{i}",
+                        index=None
+                    )
+                    st.write("")
+
+                submit_btn = st.form_submit_button("Submit Jawaban & Evaluasi Nilai", type="primary")
+
+            if submit_btn:
+                if not full_name or not nik or not phone or not company or not selected_dist or not job_role:
+                    st.error("Mohon lengkapi seluruh kolom Data Diri Peserta (termasuk Distrik dan Jabatan) sebelum submit!")
+                elif any(user_answers[i] is None for i in range(len(QUESTIONS))):
+                    st.warning("Pastikan seluruh 25 soal telah dijawab!")
+                else:
+                    with st.spinner("Sedang memproses evaluasi nilai dan menyimpan sertifikat..."):
+                        correct_count = 0
+                        for i, q in enumerate(QUESTIONS):
+                            selected_val = user_answers[i]
+                            raw_ans = q['answer']
+                            if isinstance(raw_ans, int):
+                                correct_val = q['options'][raw_ans]
+                            else:
+                                correct_val = str(raw_ans)
+
+                            if str(selected_val).strip().lower() == str(correct_val).strip().lower():
+                                correct_count += 1
+
+                        score = correct_count * 4
+
+                        dist_parts = selected_dist.split(" - ", 1)
+                        dist_code = dist_parts[0].strip()
+                        dist_name = dist_parts[1].strip() if len(dist_parts) > 1 else ""
+
+                        passed = score >= 80
+                        clean_phone_str = str(phone).strip()
+
+                        if passed:
+                            cert_no_sj = get_next_cert_number("SJ")
+                            cert_no_in = get_next_cert_number("IN")
+                            exp_date = (training_date + relativedelta(months=24)).strftime("%Y-%m-%d")
+
+                            record_payload = {
+                                'training_date': str(training_date),
+                                'full_name': full_name.strip(),
+                                'nik': nik.strip(),
+                                'phone': clean_phone_str,
+                                'job_role': job_role.strip(),
+                                'company': company.strip(),
+                                'district': dist_code,
+                                'district_name': dist_name,
+                                'score': score,
+                                'status': 'LULUS',
+                                'cert_no_sj': cert_no_sj,
+                                'cert_no_in': cert_no_in,
+                                'expiry_date': exp_date
+                            }
+                            saved = save_training_record(record_payload)
+
+                            if not saved:
+                                st.warning("Data Anda sudah tercatat sebelumnya. Menampilkan sertifikat yang telah diterbitkan...")
+
+                            pdf_sj = generate_certificate(
+                                airline="SJ",
+                                cert_no=cert_no_sj,
+                                name=full_name.strip(),
+                                training_date_str=str(training_date)
+                            )
+
+                            pdf_in = generate_certificate(
+                                airline="IN",
+                                cert_no=cert_no_in,
+                                name=full_name.strip(),
+                                training_date_str=str(training_date)
+                            )
+
+                            st.session_state['exam_result'] = {
+                                'passed': True,
+                                'score': score,
+                                'correct_count': correct_count,
+                                'full_name': full_name.strip(),
+                                'pdf_sj': pdf_sj,
+                                'pdf_in': pdf_in
+                            }
+                        else:
+                            record_payload = {
+                                'training_date': str(training_date),
+                                'full_name': full_name.strip(),
+                                'nik': nik.strip(),
+                                'phone': clean_phone_str,
+                                'job_role': job_role.strip(),
+                                'company': company.strip(),
+                                'district': dist_code,
+                                'district_name': dist_name,
+                                'score': score,
+                                'status': 'TIDAK LULUS',
+                                'cert_no_sj': '-',
+                                'cert_no_in': '-',
+                                'expiry_date': '-'
+                            }
+                            save_training_record(record_payload)
+                            st.session_state['exam_result'] = {
+                                'passed': False,
+                                'score': score,
+                                'correct_count': correct_count
+                            }
+                    st.rerun()
 
 
 # ==================== MENU 3: DASHBOARD INSTRUKTUR & RECORDS ====================
 elif menu == "Dashboard Instruktur & Records":
     st.title("📊 Training Records & Audit Report (Google Sheets Cloud)")
+
+    # ==================== PANEL KONTROL LOCK/UNLOCK & TOKEN SESI ====================
+    exam_cfg_dash = get_exam_config_dg()
+    if "input_token_dg" not in st.session_state:
+        st.session_state["input_token_dg"] = exam_cfg_dash.get("token", "DG2026")
+
+    with st.expander("🔐 **Kontrol Akses Ujian & Token Sesi (DG Awareness)**", expanded=True):
+        if exam_cfg_dash.get("status") == "UNLOCKED":
+            st.success(f"🟢 **STATUS UJIAN: DIBUKA (UNLOCKED)** — Token Aktif: **`{exam_cfg_dash.get('token', '-')}`** *(Diperbarui: {exam_cfg_dash.get('updated_at', '-')})*")
+        else:
+            st.error(f"🔴 **STATUS UJIAN: DIKUNCI (LOCKED)** — Peserta tidak dapat mengakses soal ujian. *(Terakhir diubah: {exam_cfg_dash.get('updated_at', '-')})*")
+
+        c_tok_in, c_tok_rnd = st.columns([3, 1])
+        with c_tok_in:
+            token_baru_dg = st.text_input(
+                "Token Sesi Ujian (Huruf/Angka tanpa spasi):",
+                key="input_token_dg",
+                placeholder="Contoh: DG2026 atau CGK15"
+            )
+        with c_tok_rnd:
+            st.markdown("<div style='margin-top: 28px;'></div>", unsafe_allow_html=True)
+            if st.button("🎲 Acak Token", use_container_width=True, key="btn_gen_token_dg"):
+                st.session_state["input_token_dg"] = _generate_random_token("DG")
+                st.rerun()
+
+        c_act1, c_act2 = st.columns(2)
+        with c_act1:
+            if st.button("🔓 Buka Ujian & Simpan Token", type="primary", use_container_width=True, key="btn_unlock_dg"):
+                tok_clean = "".join(c for c in str(token_baru_dg).strip().upper() if c.isalnum())
+                if not tok_clean:
+                    st.warning("Mohon isi Token Sesi terlebih dahulu!")
+                else:
+                    save_exam_config_dg("UNLOCKED", tok_clean)
+                    st.session_state["input_token_dg"] = tok_clean
+                    st.success(f"✅ Ujian DIBUKA dengan Token: {tok_clean}")
+                    st.rerun()
+        with c_act2:
+            if st.button("🔒 Kunci Ujian Sekarang", type="secondary", use_container_width=True, key="btn_lock_dg"):
+                tok_clean = "".join(c for c in str(token_baru_dg).strip().upper() if c.isalnum()) or exam_cfg_dash.get("token", "DG2026")
+                save_exam_config_dg("LOCKED", tok_clean)
+                st.warning("🔒 Ujian berhasil DIKUNCI!")
+                st.rerun()
 
     with st.expander("⚙️ **Pengaturan Khusus & Refresh Data Cache**", expanded=False):
         c_tool1, c_tool2 = st.columns(2)
@@ -500,6 +743,7 @@ elif menu == "Dashboard Instruktur & Records":
             st.caption("Membersihkan cache internal agar data Google Sheets termutakhir langsung terbaca.")
             if st.button("🔄 Refresh Data Cache", type="primary"):
                 reset_cert_sequence()
+                get_exam_config_dg.clear()
                 st.cache_data.clear()
                 st.cache_resource.clear()
                 st.success("✅ Cache berhasil dibersihkan!")
